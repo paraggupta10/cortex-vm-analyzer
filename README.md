@@ -10,8 +10,9 @@ queried** -- every metric, every hostname, and every "incident" is
 synthetically generated so the app can be cloned and demoed by anyone with
 zero setup.
 
-<!-- TODO: add a screenshot of the "AI Analysis" tab here -->
-<!-- TODO: add a screenshot of the "Metrics Overview" tab here -->
+![AI Analysis tab](screenshots/ai-analysis.png)
+![Metrics Overview tab](screenshots/metrics-overview.png)
+![Compare VMs tab](screenshots/compare-vms.png)
 
 ## Why I built this
 
