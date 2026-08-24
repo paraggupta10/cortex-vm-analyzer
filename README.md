@@ -16,13 +16,27 @@ zero setup.
 
 ## Why I built this
 
-I wanted a small, self-contained project to demonstrate a pattern I find
-genuinely useful in real observability work: pairing a deterministic,
-explainable rule engine with an LLM narrative layer, so the system stays
-useful and legible even when the AI call is unavailable, rate-limited, or
-just wrong. Most "AI observability" demos either fake the AI entirely or
-completely fall over without an API key. This one is built so the
-AI is a strict enhancement on top of a system that already works without it.
+The idea comes from a real operational pattern I've dealt with running
+large fleets of servers (think hundreds of machines behind a piece of
+email infrastructure): every so often a handful of hosts start behaving
+abnormally -- more failures, more latency -- without an obvious single
+cause. One of the more useful diagnostic moves in that situation is
+comparing the suspect host's infra-level metrics (CPU, memory, disk,
+network) against a healthy peer running the same workload, to see whether
+the difference already shows up at the infrastructure level before
+chasing it through application logs process by process. That's why
+**Compare VMs** is a first-class tab here rather than an afterthought --
+the goal was never just "analyze one VM," it was "is this host actually
+different from its healthy peers, and if so, where."
+
+Beyond that specific motivation, I wanted a small, self-contained project
+to demonstrate a pattern I find genuinely useful in real observability
+work: pairing a deterministic, explainable rule engine with an LLM
+narrative layer, so the system stays useful and legible even when the AI
+call is unavailable, rate-limited, or just wrong. Most "AI observability"
+demos either fake the AI entirely or completely fall over without an API
+key. This one is built so the AI is a strict enhancement on top of a
+system that already works without it.
 
 ## How this works (AI-fallback design)
 
