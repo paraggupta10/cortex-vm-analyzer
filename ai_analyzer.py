@@ -59,11 +59,27 @@ RESPONSE_SCHEMA_HINT = {
 
 REQUIRED_KEYS = {"summary", "diagnostics", "issues", "recommendations"}
 
+# Values that mean "no real key configured" even though the env var is
+# technically non-empty -- most commonly the literal placeholder left over
+# from copying .env.example to .env without editing it.
+PLACEHOLDER_KEY_VALUES = {"", "your-openai-api-key-here"}
+
+
+def is_api_key_configured(value: Optional[str] = None) -> bool:
+    """
+    True if `value` (or OPENAI_API_KEY from the environment) looks like an
+    actual key rather than being unset or left as the .env.example
+    placeholder.
+    """
+    if value is None:
+        value = os.environ.get("OPENAI_API_KEY", "")
+    return bool(value) and value.strip().lower() not in PLACEHOLDER_KEY_VALUES
+
 
 def _get_client():
-    """Return an OpenAI client if a key is configured, else None."""
+    """Return an OpenAI client if a real key is configured, else None."""
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not api_key:
+    if not is_api_key_configured(api_key):
         return None
     try:
         from openai import OpenAI

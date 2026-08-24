@@ -13,8 +13,6 @@ architecture write-up.
 
 from __future__ import annotations
 
-import os
-
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -166,7 +164,7 @@ window_input = st.sidebar.selectbox(
 run_clicked = st.sidebar.button("Run Analysis", type="primary")
 
 st.sidebar.divider()
-api_key_configured = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+api_key_configured = ai_analyzer.is_api_key_configured()
 if api_key_configured:
     st.sidebar.success("OpenAI API key detected -- AI narrative enabled.")
 else:
