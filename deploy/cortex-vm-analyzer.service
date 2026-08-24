@@ -1,0 +1,30 @@
+# systemd unit for running Cortex VM Analyzer directly on a Linux host,
+# as an alternative to the Docker/Compose setup.
+#
+# Install:
+#   sudo cp deploy/cortex-vm-analyzer.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now cortex-vm-analyzer
+#
+# Adjust User, WorkingDirectory, and ExecStart's venv path to match your
+# deployment target -- the values below assume the repo is checked out to
+# /opt/cortex-vm-analyzer and run by a dedicated, unprivileged "app" user.
+
+[Unit]
+Description=Cortex VM Analyzer (Streamlit)
+After=network.target
+
+[Service]
+Type=simple
+User=app
+Group=app
+WorkingDirectory=/opt/cortex-vm-analyzer
+EnvironmentFile=/opt/cortex-vm-analyzer/.env
+ExecStart=/opt/cortex-vm-analyzer/.venv/bin/streamlit run app.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

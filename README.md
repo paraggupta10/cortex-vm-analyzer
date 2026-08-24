@@ -138,6 +138,23 @@ docker compose up --build
 
 Then open http://localhost:8501 in your browser.
 
+### Option 3: Bare-metal (systemd)
+
+For a more "production ops" style deployment on a plain Linux VM (no
+containers), a systemd unit and install helper are included under
+`deploy/`:
+
+```bash
+sudo ./deploy/install.sh
+```
+
+This creates a dedicated unprivileged `app` user, installs the app to
+`/opt/cortex-vm-analyzer` with its own virtualenv, and registers it as a
+systemd service (`systemctl status cortex-vm-analyzer`) so it survives
+reboots and restarts on failure. See `deploy/cortex-vm-analyzer.service`
+for the unit definition -- adjust `User`/`WorkingDirectory`/paths to match
+your target host.
+
 ### Using AI analysis (optional)
 
 By default, with no `OPENAI_API_KEY` set, the app runs entirely offline
@@ -162,6 +179,8 @@ OPENAI_MODEL=gpt-4o-mini
 | `history_db.py`       | SQLite-backed history of past analyses                            |
 | `report_generator.py` | PDF report generation (ReportLab + Matplotlib)                    |
 | `app.py`              | Streamlit dashboard tying everything together                     |
+| `deploy/cortex-vm-analyzer.service` | systemd unit for a bare-metal deployment                    |
+| `deploy/install.sh`   | Install helper for the systemd deployment path                    |
 
 ## Disclaimer
 
