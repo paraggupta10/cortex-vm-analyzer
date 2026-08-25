@@ -98,6 +98,83 @@ def summarize(metrics) -> Dict[str, Dict]:
     return summary
 
 
+def summarize_processes(metrics) -> Dict[str, Dict]:
+    """
+    Build per-process summary statistics from a VMMetrics object's
+    process_metrics. Shape:
+
+    {
+      "app-server": {"cpu_pct": {...}, "rss_mb": {...}, "fd_count": {...}},
+      "worker": {...},
+      ...
+    }
+    """
+    return {
+        process: {
+            metric_name: _series_stats(series)
+            for metric_name, series in series_by_metric.items()
+        }
+        for process, series_by_metric in getattr(metrics, "process_metrics", {}).items()
+    }
+
+
+def process_summary_table(process_summary: Dict[str, Dict]) -> pd.DataFrame:
+    """Flatten a summarize_processes() result into a display-friendly DataFrame."""
+    rows: List[Dict] = []
+    for process, stats_by_metric in process_summary.items():
+        for metric_name, stats in stats_by_metric.items():
+            rows.append({
+                "process": process,
+                "metric": metric_name,
+                "min": round(stats["min"], 2),
+                "avg": round(stats["avg"], 2),
+                "p95": round(stats["p95"], 2),
+                "max": round(stats["max"], 2),
+            })
+    return pd.DataFrame(rows)
+
+
+def compare_process_summaries(process_summaries_by_host: Dict[str, Dict]) -> pd.DataFrame:
+    """
+    Build a cross-host process comparison table: one row per
+    (process, metric), one column per host (that host's average value),
+    plus a 'spread' column (max - min across hosts), sorted so the
+    largest spread comes first.
+
+    This is the core "is the difference between a healthy and an
+    unhealthy host already visible at the process level" view -- a large
+    spread on one process's rss_mb or cpu_pct is exactly the kind of
+    signal that points at a resource bottleneck or leak in a specific
+    process before ever opening application logs.
+    """
+    hosts = list(process_summaries_by_host.keys())
+    processes: List[str] = []
+    for host_summary in process_summaries_by_host.values():
+        for proc in host_summary.keys():
+            if proc not in processes:
+                processes.append(proc)
+
+    metric_names = ["cpu_pct", "rss_mb", "fd_count"]
+    rows: List[Dict] = []
+    for proc in processes:
+        for metric_name in metric_names:
+            row: Dict = {"process": proc, "metric": metric_name}
+            values = []
+            for host in hosts:
+                stats = process_summaries_by_host.get(host, {}).get(proc, {}).get(metric_name)
+                avg = stats["avg"] if stats else None
+                row[host] = round(avg, 2) if avg is not None else None
+                if avg is not None:
+                    values.append(avg)
+            row["spread"] = round(max(values) - min(values), 2) if len(values) >= 2 else 0.0
+            rows.append(row)
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values("spread", ascending=False).reset_index(drop=True)
+    return df
+
+
 def summary_table(summary: Dict) -> pd.DataFrame:
     """Flatten a summary dict into a display-friendly DataFrame."""
     rows: List[Dict] = []

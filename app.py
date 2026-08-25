@@ -62,32 +62,34 @@ _init_state()
 def run_single_analysis(hostname: str, window: str, use_cache: bool = True):
     """
     Run the full pipeline for one host: generate metrics -> summarize ->
-    detect anomalies -> AI (or fallback) narrative. Uses the disk cache
-    when possible. Returns (result_dict, cache_hit: bool, df, summary, anomalies).
+    detect anomalies (VM-level and process-level) -> AI (or fallback)
+    narrative. Uses the disk cache when possible. Returns
+    (result_dict, cache_hit, df, summary, anomalies, process_df,
+    process_summary, process_anomalies).
     """
     cache_key = cache_manager.make_cache_key(hostname, window, kind="single")
+
+    metrics = metrics_generator.generate_vm_metrics(hostname, window=window)
+    df = metrics.to_dataframe()
+    process_df = metrics.process_dataframe()
+    summary = data_processor.summarize(metrics)
+    process_summary = data_processor.summarize_processes(metrics)
+    anomalies = anomaly_detector.anomalies_to_dicts(anomaly_detector.detect_anomalies(metrics))
+    process_anomalies = anomaly_detector.anomalies_to_dicts(anomaly_detector.detect_process_anomalies(metrics))
 
     if use_cache:
         cached = cache_manager.get(cache_key)
         if cached is not None:
-            metrics = metrics_generator.generate_vm_metrics(hostname, window=window)
-            df = metrics.to_dataframe()
-            summary = data_processor.summarize(metrics)
-            anomalies = anomaly_detector.anomalies_to_dicts(anomaly_detector.detect_anomalies(metrics))
-            return cached, True, df, summary, anomalies
+            return cached, True, df, summary, anomalies, process_df, process_summary, process_anomalies
 
-    metrics = metrics_generator.generate_vm_metrics(hostname, window=window)
-    df = metrics.to_dataframe()
-    summary = data_processor.summarize(metrics)
-    anomaly_objs = anomaly_detector.detect_anomalies(metrics)
-    anomalies = anomaly_detector.anomalies_to_dicts(anomaly_objs)
-
-    analysis = ai_analyzer.analyze_vm(summary, anomalies)
+    analysis = ai_analyzer.analyze_vm(
+        summary, anomalies, process_summary=process_summary, process_anomalies=process_anomalies,
+    )
     cache_manager.set(cache_key, analysis)
 
     history_db.record_analysis(hostname, window, analysis, run_type="single")
 
-    return analysis, False, df, summary, anomalies
+    return analysis, False, df, summary, anomalies, process_df, process_summary, process_anomalies
 
 
 def run_compare_analysis(hostnames, window: str, use_cache: bool = True):
@@ -97,23 +99,33 @@ def run_compare_analysis(hostnames, window: str, use_cache: bool = True):
 
     summaries = []
     anomalies_by_host = {}
+    process_summaries_by_host = {}
+    process_anomalies_by_host = {}
     for host in hostnames:
         metrics = metrics_generator.generate_vm_metrics(host, window=window)
         summary = data_processor.summarize(metrics)
         anomalies = anomaly_detector.anomalies_to_dicts(anomaly_detector.detect_anomalies(metrics))
         summaries.append(summary)
         anomalies_by_host[host] = anomalies
+        process_summaries_by_host[host] = data_processor.summarize_processes(metrics)
+        process_anomalies_by_host[host] = anomaly_detector.anomalies_to_dicts(
+            anomaly_detector.detect_process_anomalies(metrics)
+        )
 
     if use_cache:
         cached = cache_manager.get(cache_key)
         if cached is not None:
-            return cached, True, summaries, anomalies_by_host
+            return cached, True, summaries, anomalies_by_host, process_summaries_by_host, process_anomalies_by_host
 
-    analysis = ai_analyzer.compare_vms(summaries, anomalies_by_host)
+    analysis = ai_analyzer.compare_vms(
+        summaries, anomalies_by_host,
+        process_summaries_by_host=process_summaries_by_host,
+        process_anomalies_by_host=process_anomalies_by_host,
+    )
     cache_manager.set(cache_key, analysis)
     history_db.record_analysis(",".join(hostnames), window, analysis, run_type="compare")
 
-    return analysis, False, summaries, anomalies_by_host
+    return analysis, False, summaries, anomalies_by_host, process_summaries_by_host, process_anomalies_by_host
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +198,9 @@ if run_clicked:
     st.session_state["current_hostname"] = hostname_input
     st.session_state["current_window"] = window_input
     with st.spinner(f"Analyzing {hostname_input} over {window_input}..."):
-        result, cache_hit, df, summary, anomalies = run_single_analysis(hostname_input, window_input)
+        result, cache_hit, df, summary, anomalies, process_df, process_summary, process_anomalies = (
+            run_single_analysis(hostname_input, window_input)
+        )
     st.session_state["last_result"] = {
         "hostname": hostname_input,
         "window": window_input,
@@ -194,6 +208,9 @@ if run_clicked:
         "df": df,
         "summary": summary,
         "anomalies": anomalies,
+        "process_df": process_df,
+        "process_summary": process_summary,
+        "process_anomalies": process_anomalies,
     }
     st.session_state["last_cache_hit"] = cache_hit
 
@@ -250,6 +267,8 @@ with tab_ai:
             hostname=last["hostname"], window=last["window"],
             summary=last["summary"], anomalies=last["anomalies"],
             analysis=result, df=last["df"],
+            process_summary=last.get("process_summary"),
+            process_anomalies=last.get("process_anomalies"),
         )
         st.download_button(
             "Download PDF report", data=pdf_bytes,
@@ -282,6 +301,31 @@ with tab_metrics:
         if selected_ifaces:
             st.plotly_chart(plot_metric(df, selected_ifaces, "Network Throughput", "Mbps"), use_container_width=True)
 
+        st.divider()
+        st.subheader("Per-process metrics")
+        st.caption(
+            "The same process set runs on every demo host -- this is what makes "
+            "comparing one process across hosts (see Compare VMs) a meaningful "
+            "way to isolate a resource bottleneck or memory leak."
+        )
+        process_df = last.get("process_df")
+        if process_df is not None and not process_df.empty:
+            proc_metric = st.selectbox(
+                "Process metric", options=["cpu_pct", "rss_mb", "fd_count", "threads"], key="proc_metric_select",
+            )
+            fig = go.Figure()
+            for proc in sorted(process_df["process"].unique()):
+                proc_series = process_df[process_df["process"] == proc]
+                fig.add_trace(go.Scatter(
+                    x=proc_series["timestamp"], y=proc_series[proc_metric], mode="lines", name=proc,
+                ))
+            fig.update_layout(
+                title=f"Per-process {proc_metric}", yaxis_title=proc_metric, xaxis_title="Time",
+                height=350, margin=dict(l=10, r=10, t=40, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02),
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
 # ---------------------------------------------------------------------------
 # Tab: Raw Data
 # ---------------------------------------------------------------------------
@@ -300,6 +344,12 @@ with tab_raw:
         st.dataframe(data_processor.summary_table(last["summary"]), use_container_width=True)
         st.json(last["summary"])
 
+        st.subheader("Per-process summary statistics")
+        st.dataframe(
+            data_processor.process_summary_table(last.get("process_summary", {})),
+            use_container_width=True,
+        )
+
 # ---------------------------------------------------------------------------
 # Tab: Compare VMs
 # ---------------------------------------------------------------------------
@@ -315,11 +365,15 @@ with tab_compare:
 
     if st.button("Run Comparison", disabled=len(compare_hosts) < 2):
         with st.spinner("Comparing hosts..."):
-            result, cache_hit, summaries, anomalies_by_host = run_compare_analysis(compare_hosts, compare_window)
+            result, cache_hit, summaries, anomalies_by_host, process_summaries_by_host, process_anomalies_by_host = (
+                run_compare_analysis(compare_hosts, compare_window)
+            )
         st.session_state["compare_result"] = {
             "hostnames": compare_hosts, "window": compare_window,
             "result": result, "summaries": summaries,
             "anomalies_by_host": anomalies_by_host, "cache_hit": cache_hit,
+            "process_summaries_by_host": process_summaries_by_host,
+            "process_anomalies_by_host": process_anomalies_by_host,
         }
 
     if len(compare_hosts) < 2:
@@ -344,9 +398,26 @@ with tab_compare:
         for rec in result.get("recommendations", []):
             st.markdown(f"- {rec}")
 
+        st.divider()
+        st.subheader("Process-level comparison")
+        st.caption(
+            "Same process across hosts, sorted by the biggest spread between "
+            "them -- this is the view that turns 'this host looks unhealthy' "
+            "into 'specifically this process is the reason', before hopping "
+            "to application-level debugging."
+        )
+        process_compare_df = data_processor.compare_process_summaries(
+            compare_last.get("process_summaries_by_host", {})
+        )
+        if not process_compare_df.empty:
+            st.dataframe(process_compare_df, use_container_width=True)
+        else:
+            st.info("No per-process data available for the compared hosts.")
+
         pdf_bytes = report_generator.generate_comparison_report(
             hostnames=compare_last["hostnames"], window=compare_last["window"],
             summaries=compare_last["summaries"], analysis=result,
+            process_summaries_by_host=compare_last.get("process_summaries_by_host"),
         )
         st.download_button(
             "Download comparison PDF", data=pdf_bytes,

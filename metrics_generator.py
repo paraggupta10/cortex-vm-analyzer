@@ -45,6 +45,12 @@ DEMO_HOSTNAMES = [
 DISK_MOUNTPOINTS = ["/", "/data"]
 NETWORK_INTERFACES = ["eth0", "eth1"]
 
+# Generic process names -- every demo host runs the same fictional set of
+# processes, which is what makes host-to-host process comparison meaningful:
+# the same process on two "identical" hosts should look similar unless
+# something is actually wrong with one of them.
+PROCESS_NAMES = ["app-server", "worker", "cache-agent", "db-proxy"]
+
 TIME_WINDOW_PRESETS = {
     "1h": timedelta(hours=1),
     "6h": timedelta(hours=6),
@@ -88,11 +94,12 @@ class VMMetrics:
     disk_pct: Dict[str, np.ndarray]
     disk_io_pct: np.ndarray
     network_mbps: Dict[str, np.ndarray]
+    process_metrics: Dict[str, Dict[str, np.ndarray]] = field(default_factory=dict)
     injected_anomaly: str = "none"
     metadata: Dict = field(default_factory=dict)
 
     def to_dataframe(self) -> pd.DataFrame:
-        """Flatten the metrics bundle into a tidy pandas DataFrame."""
+        """Flatten the VM-level metrics bundle into a tidy pandas DataFrame."""
         data = {
             "timestamp": self.timestamps,
             "cpu_pct": self.cpu_pct,
@@ -104,6 +111,18 @@ class VMMetrics:
         for iface, series in self.network_mbps.items():
             data[f"network_mbps[{iface}]"] = series
         return pd.DataFrame(data)
+
+    def process_dataframe(self) -> pd.DataFrame:
+        """Flatten per-process metrics into a tidy, long-form DataFrame with
+        one row per (timestamp, process)."""
+        frames = []
+        for proc, series_by_metric in self.process_metrics.items():
+            frame = {"timestamp": self.timestamps, "process": proc}
+            frame.update(series_by_metric)
+            frames.append(pd.DataFrame(frame))
+        if not frames:
+            return pd.DataFrame(columns=["timestamp", "process"])
+        return pd.concat(frames, ignore_index=True)
 
 
 def _daily_wave(n_points: int, interval_minutes: int, phase_hours: float = 0.0,
@@ -194,6 +213,37 @@ def generate_vm_metrics(
         noise = np.abs(rng.normal(0, iface_base * 0.1 + 1, n_points))
         network_mbps[iface] = _clip(wave + noise, low=0.0, high=link_speed)
 
+    # --- per-process metrics: every host runs the same fictional process
+    # set (PROCESS_NAMES), which is what makes comparing "the same process"
+    # across a healthy and an unhealthy host meaningful -- a real
+    # resource-bottleneck or memory-leak investigation usually starts at
+    # the VM level, then drills into *which process* is actually
+    # responsible before ever looking at application logs.
+    process_metrics: Dict[str, Dict[str, np.ndarray]] = {}
+    for i, proc in enumerate(PROCESS_NAMES):
+        proc_seed = (base_seed ^ ((i + 1) * 0x9E3779B1)) & 0xFFFFFFFF
+        proc_rng = np.random.default_rng(proc_seed)
+
+        cpu_base = 5 + (proc_seed % 20)  # 5-24% baseline per process
+        proc_cpu = cpu_base + 4 * _daily_wave(n_points, interval_minutes, phase_hours=cpu_phase + i)
+        proc_cpu = _clip(proc_cpu + proc_rng.normal(0, 1.5, n_points))
+
+        rss_base = 150 + (proc_seed % 400)  # 150-549 MB baseline, roughly stable
+        proc_rss = _clip(rss_base + proc_rng.normal(0, rss_base * 0.03, n_points), low=10.0, high=8192.0)
+
+        fd_base = 20 + (proc_seed % 60)
+        proc_fd = fd_base + np.abs(proc_rng.normal(0, 3.0, n_points))
+
+        thread_base = 4 + (proc_seed % 12)
+        proc_threads = float(thread_base) + np.abs(proc_rng.normal(0, 0.5, n_points))
+
+        process_metrics[proc] = {
+            "cpu_pct": proc_cpu,
+            "rss_mb": proc_rss,
+            "fd_count": proc_fd,
+            "threads": proc_threads,
+        }
+
     # --- inject the chosen anomaly scenario ---
     if anomaly == "cpu_spike":
         spike_len = max(3, n_points // 12)
@@ -201,10 +251,26 @@ def generate_vm_metrics(
         cpu[spike_start:spike_start + spike_len] = _clip(
             cpu[spike_start:spike_start + spike_len] + rng.uniform(40, 55, spike_len)
         )
+        # The VM-level spike is driven by one specific runaway process --
+        # this is the process-level signature that a "which process is
+        # actually the outlier" comparison should surface.
+        target_process = PROCESS_NAMES[base_seed % len(PROCESS_NAMES)]
+        proc_cpu = process_metrics[target_process]["cpu_pct"]
+        proc_cpu[spike_start:spike_start + spike_len] = _clip(
+            proc_cpu[spike_start:spike_start + spike_len] + rng.uniform(35, 50, spike_len)
+        )
     elif anomaly == "memory_leak":
         leak_start = n_points // 4
         ramp = np.linspace(0, 45, n_points - leak_start)
         memory[leak_start:] = _clip(memory[leak_start:] + ramp)
+        # Same idea: the VM-level memory growth traces back to one
+        # process whose RSS climbs steadily -- the classic memory-leak
+        # signature a process-level comparison is meant to catch.
+        target_process = PROCESS_NAMES[base_seed % len(PROCESS_NAMES)]
+        rss_ramp = np.linspace(0, py_rng.uniform(300, 650), n_points - leak_start)
+        process_metrics[target_process]["rss_mb"][leak_start:] = _clip(
+            process_metrics[target_process]["rss_mb"][leak_start:] + rss_ramp, low=10.0, high=8192.0
+        )
     elif anomaly == "disk_fill":
         target_mount = DISK_MOUNTPOINTS[base_seed % len(DISK_MOUNTPOINTS)]
         fill_start = n_points // 5
@@ -236,6 +302,7 @@ def generate_vm_metrics(
         disk_pct=disk_pct,
         disk_io_pct=disk_io,
         network_mbps=network_mbps,
+        process_metrics=process_metrics,
         injected_anomaly=anomaly,
         metadata=metadata,
     )

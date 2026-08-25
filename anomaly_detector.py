@@ -30,6 +30,23 @@ THRESHOLDS = {
 SPIKE_WINDOW = 12
 SPIKE_MULTIPLIER = 2.5
 
+# Process-level thresholds. These are intentionally different from the
+# VM-level ones above: a single process pinning one core looks very
+# different from overall VM CPU being high, and a growing RSS on one
+# process is the sharpest available memory-leak signal -- it's usually
+# visible here well before it's obvious at the VM level.
+PROCESS_THRESHOLDS = {
+    "cpu_pct": {"limit": 60.0, "sustained_fraction": 0.15, "label": "process CPU usage"},
+    "rss_mb": {"limit": 800.0, "sustained_fraction": 0.15, "label": "process resident memory"},
+    "fd_count": {"limit": 200.0, "sustained_fraction": 0.15, "label": "process open file descriptors"},
+}
+
+# A process's RSS is flagged as a likely leak if it grows by at least this
+# many MB from the first tenth of the window to the last tenth -- a much
+# more direct leak signal than a static threshold, since some processes
+# simply run with a high baseline RSS.
+PROCESS_RSS_GROWTH_MB = 150.0
+
 SEVERITY_ORDER = {"critical": 3, "warning": 2, "info": 1}
 
 
@@ -64,8 +81,8 @@ def _severity_for_excess(value: float, limit: float) -> str:
     return "info"
 
 
-def _check_threshold(name: str, subsystem: str, series: np.ndarray) -> List[Anomaly]:
-    rule = THRESHOLDS[name]
+def _check_threshold(name: str, subsystem: str, series: np.ndarray, rule: Dict = None) -> List[Anomaly]:
+    rule = rule or THRESHOLDS[name]
     limit = rule["limit"]
     if len(series) == 0:
         return []
@@ -85,13 +102,13 @@ def _check_threshold(name: str, subsystem: str, series: np.ndarray) -> List[Anom
     )]
 
 
-def _check_spikes(name: str, subsystem: str, series: np.ndarray) -> List[Anomaly]:
+def _check_spikes(name: str, subsystem: str, series: np.ndarray, rule: Dict = None) -> List[Anomaly]:
     anomalies: List[Anomaly] = []
     n = len(series)
     if n < SPIKE_WINDOW + 1:
         return anomalies
 
-    rule = THRESHOLDS.get(name, {"label": name})
+    rule = rule or THRESHOLDS.get(name, {"label": name})
     rolling_avg = np.convolve(series, np.ones(SPIKE_WINDOW) / SPIKE_WINDOW, mode="valid")
     # rolling_avg[i] corresponds to series[i + SPIKE_WINDOW - 1]
     offset = SPIKE_WINDOW - 1
@@ -147,6 +164,54 @@ def detect_anomalies(metrics) -> List[Anomaly]:
     for iface, series in metrics.network_mbps.items():
         anomalies += _check_threshold("network_mbps", f"network:{iface}", series)
         anomalies += _check_spikes("network_mbps", f"network:{iface}", series)
+
+    anomalies.sort(key=lambda a: SEVERITY_ORDER.get(a.severity, 0), reverse=True)
+    return anomalies
+
+
+def _check_rss_growth(process: str, series: np.ndarray) -> List[Anomaly]:
+    """Flag a process whose RSS grew substantially over the window -- the
+    clearest available signature of a memory leak, and independent of
+    whatever a process's baseline RSS happens to be."""
+    n = len(series)
+    if n < 10:
+        return []
+    head = float(np.mean(series[: max(1, n // 10)]))
+    tail = float(np.mean(series[-max(1, n // 10):]))
+    growth = tail - head
+    if growth < PROCESS_RSS_GROWTH_MB:
+        return []
+    severity = "critical" if growth >= PROCESS_RSS_GROWTH_MB * 2.5 else "warning"
+    message = (
+        f"Resident memory on process '{process}' grew by {growth:.0f} MB "
+        f"over the window ({head:.0f} MB -> {tail:.0f} MB) -- consistent with a memory leak."
+    )
+    return [Anomaly(
+        metric="rss_mb", subsystem=f"process:{process}", kind="growth",
+        severity=severity, message=message, value=tail, threshold=head + PROCESS_RSS_GROWTH_MB,
+    )]
+
+
+def detect_process_anomalies(metrics) -> List[Anomaly]:
+    """
+    Run process-level threshold, spike, and RSS-growth checks across every
+    process in a VMMetrics object's process_metrics. This is what lets an
+    investigation go from "this VM looks unhealthy" to "specifically this
+    process is the reason" before ever looking at application logs.
+    """
+    anomalies: List[Anomaly] = []
+    for process, series_by_metric in getattr(metrics, "process_metrics", {}).items():
+        subsystem = f"process:{process}"
+        for metric_name in ("cpu_pct", "rss_mb", "fd_count"):
+            series = series_by_metric.get(metric_name)
+            if series is None:
+                continue
+            rule = PROCESS_THRESHOLDS[metric_name]
+            anomalies += _check_threshold(metric_name, subsystem, series, rule=rule)
+            anomalies += _check_spikes(metric_name, subsystem, series, rule=rule)
+        rss_series = series_by_metric.get("rss_mb")
+        if rss_series is not None:
+            anomalies += _check_rss_growth(process, rss_series)
 
     anomalies.sort(key=lambda a: SEVERITY_ORDER.get(a.severity, 0), reverse=True)
     return anomalies

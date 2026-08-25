@@ -89,6 +89,40 @@ def _summary_table(summary: Dict) -> Table:
     return table
 
 
+def _process_anomalies_table(process_anomalies: List[Dict]) -> Table:
+    rows = [["Severity", "Process / metric", "Message"]]
+    for a in process_anomalies:
+        rows.append([a["severity"], a["subsystem"], a["message"]])
+    table = Table(rows, hAlign="LEFT", colWidths=[0.9 * inch, 1.3 * inch, 4.3 * inch])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2b2f38")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTSIZE", (0, 0), (-1, -1), 7.5),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    return table
+
+
+def _process_summary_table(process_summary: Dict[str, Dict]) -> Table:
+    rows = [["Process", "Metric", "Min", "Avg", "P95", "Max"]]
+    for process, stats_by_metric in process_summary.items():
+        for metric_name, stats in stats_by_metric.items():
+            rows.append([
+                process, metric_name, f"{stats.get('min', 0):.1f}", f"{stats.get('avg', 0):.1f}",
+                f"{stats.get('p95', 0):.1f}", f"{stats.get('max', 0):.1f}",
+            ])
+    table = Table(rows, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2b2f38")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f2f2")]),
+    ]))
+    return table
+
+
 def generate_single_vm_report(
     hostname: str,
     window: str,
@@ -96,6 +130,8 @@ def generate_single_vm_report(
     anomalies: List[Dict],
     analysis: Dict,
     df=None,
+    process_summary: Optional[Dict] = None,
+    process_anomalies: Optional[List[Dict]] = None,
 ) -> bytes:
     """Build a PDF report for a single-VM analysis. Returns raw PDF bytes."""
     buf = io.BytesIO()
@@ -141,6 +177,11 @@ def generate_single_vm_report(
     story.append(_summary_table(summary))
     story.append(Spacer(1, 12))
 
+    if process_summary:
+        story.append(Paragraph("Per-Process Summary Statistics", styles["SectionHeading"]))
+        story.append(_process_summary_table(process_summary))
+        story.append(Spacer(1, 12))
+
     if df is not None and not df.empty:
         story.append(Paragraph("Charts", styles["SectionHeading"]))
         story.append(_chart_image(df, ["cpu_pct", "memory_pct"], "CPU & Memory (%)"))
@@ -168,6 +209,11 @@ def generate_single_vm_report(
         ]))
         story.append(table)
 
+    if process_anomalies:
+        story.append(Spacer(1, 12))
+        story.append(Paragraph("Rule-Based Detected Process Anomalies", styles["SectionHeading"]))
+        story.append(_process_anomalies_table(process_anomalies))
+
     doc.build(story)
     buf.seek(0)
     return buf.read()
@@ -178,6 +224,7 @@ def generate_comparison_report(
     window: str,
     summaries: List[Dict],
     analysis: Dict,
+    process_summaries_by_host: Optional[Dict[str, Dict]] = None,
 ) -> bytes:
     """Build a PDF report for a comparative multi-VM analysis."""
     buf = io.BytesIO()
@@ -223,6 +270,15 @@ def generate_comparison_report(
         story.append(Paragraph(f"<b>{summary.get('hostname', 'unknown')}</b>", styles["Body"]))
         story.append(_summary_table(summary))
         story.append(Spacer(1, 8))
+
+    if process_summaries_by_host:
+        story.append(Paragraph("Per-Host Process Summary Statistics", styles["SectionHeading"]))
+        for host, process_summary in process_summaries_by_host.items():
+            if not process_summary:
+                continue
+            story.append(Paragraph(f"<b>{host}</b>", styles["Body"]))
+            story.append(_process_summary_table(process_summary))
+            story.append(Spacer(1, 8))
 
     doc.build(story)
     buf.seek(0)
